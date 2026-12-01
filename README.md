@@ -2,6 +2,12 @@
 
 A lightweight, zero-dependency **Antigravity 2.0 sidecar** that displays live official model quotas, prompt cache telemetry, active context window health, and rolling 7-day usage directly in the Antigravity side pane.
 
+<p align="center">
+  <img src="assets/screenshot-light.jpg" alt="Antigravity Usage — Light Mode" width="320" />
+  &nbsp;&nbsp;
+  <img src="assets/screenshot-dark.jpg" alt="Antigravity Usage — Dark Mode" width="320" />
+</p>
+
 ## Features
 
 - **Official Live Quotas (Weekly + 5h)** — Queries Antigravity's local `LanguageServerService` (`RetrieveUserQuotaSummary` + `GetUserStatus`) for both **Weekly** and **5-hour** remaining percentages and exact reset countdowns across model groups (Gemini Models, Claude and GPT models).
