@@ -1,0 +1,18 @@
+{
+  "display_name": "Antigravity Usage",
+  "description": "Live quota monitor, prompt cache telemetry, context window health, and 7-day usage activity for Antigravity.",
+  "command": "python3",
+  "args": ["server.py"],
+  "restart_policy": "always",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "Usage Monitor",
+    "views": [
+      {
+        "title": "Usage Monitor",
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE"
+      }
+    ]
+  }
+}
