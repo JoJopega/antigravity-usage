@@ -26,7 +26,7 @@ A lightweight, zero-dependency **Antigravity plugin** (UI sidecar + CLI) that di
 
 ## Installation
 
-### Option 1: Antigravity CLI (recommended once published)
+### Option 1: Antigravity CLI (recommended)
 
 ```bash
 agy plugin install https://github.com/JoJopega/antigravity-usage
