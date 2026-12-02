@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded container with ~11% transparent margin -->
+  <rect x="14" y="14" width="100" height="100" rx="22" fill="url(#bg)"/>
+  <!-- Quota progress track & fill -->
+  <rect x="30" y="34" width="54" height="8" rx="4" fill="#FFFFFF" fill-opacity="0.28"/>
+  <rect x="30" y="34" width="38" height="8" rx="4" fill="#FFFFFF"/>
+  <!-- Live indicator dot -->
+  <circle cx="94" cy="38" r="5" fill="#4ADE80"/>
+  <!-- 7-day activity bars -->
+  <rect x="30" y="76" width="10" height="20" rx="3" fill="#FFFFFF" fill-opacity="0.55"/>
+  <rect x="46" y="64" width="10" height="32" rx="3" fill="#FFFFFF" fill-opacity="0.72"/>
+  <rect x="62" y="54" width="10" height="42" rx="3" fill="#FFFFFF" fill-opacity="0.88"/>
+  <rect x="78" y="68" width="10" height="28" rx="3" fill="#FFFFFF" fill-opacity="0.65"/>
+  <rect x="94" y="50" width="10" height="46" rx="3" fill="#4ADE80"/>
+</svg>

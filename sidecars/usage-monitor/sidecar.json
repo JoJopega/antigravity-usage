@@ -1,5 +1,5 @@
 {
-  "display_name": "Antigravity Usage",
+  "display_name": "Usage Monitor",
   "description": "Live quota monitor, prompt cache telemetry, context window health, and 7-day usage activity for Antigravity.",
   "command": "python3",
   "args": ["server.py"],

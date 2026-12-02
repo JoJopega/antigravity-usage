@@ -3,4 +3,5 @@ __pycache__/
 .DS_Store
 *quota*.json
 *history*.json
+!plugin.json
 !sidecar.json

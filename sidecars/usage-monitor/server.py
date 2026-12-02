@@ -4,23 +4,24 @@
 Combines two ground-truth sources:
 1. Local Antigravity Language Server (Connect / HTTP on localhost):
    Real quotas, remaining fractions, model display names, and exact reset countdowns.
-2. Local transcripts (~/.gemini/antigravity/brain/*/transcript.jsonl):
+2. Local transcripts (~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl):
    Live context window usage, prompt cache hit rate & TTL countdown, session metrics,
    and rolling 7-day weekly usage breakdown.
 """
 
 from __future__ import annotations
 
-import glob
 import json
 import os
 import re
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -31,11 +32,52 @@ CACHE_TTL_SEC = 300        # 5 minutes before LLM prompt cache expires
 QUOTA_CACHE_TTL_SEC = 15   # Re-query Language Server at most every 15s (unless forced)
 WEEKLY_DAYS = 7
 
-BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
-CACHE_CANDIDATES = [
-    Path("/tmp/antigravity_usage_quota.json"),
-    Path(__file__).resolve().parents[1] / "antigravity_usage_quota.json",
-]
+
+def _resolve_brain_dir() -> Path:
+    """Locate Antigravity's brain/ directory, honoring ANTIGRAVITY_EXECUTABLE_DATA_DIR when present."""
+    data_dir = os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR")
+    if data_dir:
+        cur = Path(data_dir).resolve()
+        for candidate in (cur, *cur.parents):
+            if candidate.name == "sidecar_data":
+                return candidate.parent / "brain"
+    return Path.home() / ".gemini" / "antigravity" / "brain"
+
+
+def _get_data_dir() -> Path:
+    """Return a persistent, writable per-user data directory for cache and burn-rate history."""
+    env_dir = os.environ.get("ANTIGRAVITY_EXECUTABLE_DATA_DIR")
+    if env_dir:
+        return Path(env_dir)
+    if hasattr(os, "getuid"):
+        return Path(tempfile.gettempdir()) / f"antigravity-usage-{os.getuid()}"
+    return Path(tempfile.gettempdir()) / "antigravity-usage"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text to disk (creating parent directories as needed)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+BRAIN_DIR = _resolve_brain_dir()
+DATA_DIR = _get_data_dir()
+QUOTA_CACHE_FILE = DATA_DIR / "quota_cache.json"
+_QUOTA_HISTORY_FILE = DATA_DIR / "quota_history.json"
 
 MODEL_SELECTION_RE = re.compile(r"Model Selection` from .*? to (.+?)\.(?:\s|$)")
 CONV_ID_RE = re.compile(r'conversationId"\s*:\s*"([0-9a-f-]{36})"')
@@ -43,53 +85,70 @@ USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 
 # In-memory caches (thread-safe)
 _LOCK = threading.Lock()
+_HISTORY_LOCK = threading.Lock()
+_TRANSCRIPT_LOCK = threading.Lock()
 _LS_ENDPOINT_CACHE: tuple[str, str, bool] | None = None  # (url, token, is_https)
 _QUOTA_MEM_CACHE: tuple[float, dict] | None = None       # (fetched_at, parsed_dict)
 _TRANSCRIPT_CACHE: dict[str, tuple[float, int, dict]] = {}  # path -> (mtime, size, parsed)
-_QUOTA_HISTORY_FILE = Path("/tmp/antigravity_usage_history.json")
 _QUOTA_HISTORY: dict[str, list[list[float]]] = {}  # pool_name -> [[ts, pct], ...]
+_QUOTA_HISTORY_LOADED = False
 _BURN_WINDOW_SEC = 3600  # 60-minute rolling window for pace calculation
 
 
-def _load_quota_history() -> None:
-    if _QUOTA_HISTORY or not _QUOTA_HISTORY_FILE.exists():
+def _load_quota_history_unlocked() -> None:
+    global _QUOTA_HISTORY_LOADED
+    if _QUOTA_HISTORY_LOADED:
+        return
+    _QUOTA_HISTORY_LOADED = True
+    if not _QUOTA_HISTORY_FILE.exists():
         return
     try:
         raw = json.loads(_QUOTA_HISTORY_FILE.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             for k, v in raw.items():
                 if isinstance(v, list):
-                    _QUOTA_HISTORY[k] = [[float(t), float(p)] for t, p in v if isinstance(t, (int, float))]
+                    _QUOTA_HISTORY[k] = [
+                        [float(pt[0]), float(pt[1])]
+                        for pt in v
+                        if isinstance(pt, list)
+                        and len(pt) == 2
+                        and isinstance(pt[0], (int, float))
+                        and isinstance(pt[1], (int, float))
+                    ]
     except Exception:
         pass
 
 
 def _record_and_compute_burn(pool_name: str, pct: float, reset_sec: int, now: float) -> dict | None:
     """Track recent quota samples and compute hourly burn rate + ETA vs reset."""
-    _load_quota_history()
-    hist = _QUOTA_HISTORY.setdefault(pool_name, [])
+    with _HISTORY_LOCK:
+        _load_quota_history_unlocked()
+        hist = _QUOTA_HISTORY.setdefault(pool_name, [])
 
-    # Reset history if quota bounced upward (new rolling window)
-    if hist and pct > hist[-1][1] + 0.2:
-        hist.clear()
+        # Reset history if quota bounced upward (new rolling window)
+        if hist and pct > hist[-1][1] + 0.2:
+            hist.clear()
 
-    # Append sample if first, value changed, or >60s since last sample
-    if not hist or abs(hist[-1][1] - pct) >= 0.05 or (now - hist[-1][0]) >= 60:
-        hist.append([now, pct])
+        # Append sample if first, value changed, or >60s since last sample
+        if not hist or abs(hist[-1][1] - pct) >= 0.05 or (now - hist[-1][0]) >= 60:
+            hist.append([now, pct])
 
-    # Prune samples older than rolling window
-    cutoff = now - _BURN_WINDOW_SEC
-    hist[:] = [pt for pt in hist if pt[0] >= cutoff]
+        # Prune samples older than rolling window
+        cutoff = now - _BURN_WINDOW_SEC
+        hist[:] = [pt for pt in hist if pt[0] >= cutoff]
+
+        snapshot = json.dumps(_QUOTA_HISTORY)
+        first_pt = tuple(hist[0]) if len(hist) >= 2 else None
 
     try:
-        _QUOTA_HISTORY_FILE.write_text(json.dumps(_QUOTA_HISTORY), encoding="utf-8")
+        _atomic_write_text(_QUOTA_HISTORY_FILE, snapshot)
     except Exception:
         pass
 
-    if len(hist) < 2:
+    if first_pt is None:
         return None
 
-    t0, p0 = hist[0]
+    t0, p0 = first_pt
     elapsed = now - t0
     drop = p0 - pct
     if elapsed < 120 or drop < 0.4:
@@ -194,6 +253,12 @@ def _context_limit_for(model_name: str) -> int:
     return 200_000
 
 
+def _is_loopback_address(addr: str) -> bool:
+    """Ensure an address host is loopback before connecting with local credentials."""
+    parsed = urlparse(f"http://{addr}")
+    return (parsed.hostname or "").lower() in ("localhost", "127.0.0.1", "::1")
+
+
 def _query_ls_rpc(base_url: str, method: str, token: str, is_https: bool = False) -> dict | None:
     ctx = ssl._create_unverified_context() if is_https else None
     req = urllib.request.Request(
@@ -215,8 +280,13 @@ def _query_ls_rpc(base_url: str, method: str, token: str, is_https: bool = False
         return json.load(resp)
 
 
-def _discover_ls_candidates() -> list[tuple[int, str]]:
-    """Find all running Antigravity language_server processes and their CSRF tokens."""
+def _subprocess_no_window_kwargs() -> dict:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def _discover_ls_candidates_linux() -> list[tuple[int, str]]:
     found: list[tuple[int, str]] = []
     try:
         for entry in os.listdir("/proc"):
@@ -226,7 +296,7 @@ def _discover_ls_candidates() -> list[tuple[int, str]]:
                 with open(f"/proc/{entry}/cmdline", "rb") as f:
                     cmd = f.read().decode("utf-8", errors="ignore").replace("\x00", " ")
                 if "language_server" in cmd and "--csrf_token" in cmd:
-                    m = re.search(r"--csrf_token\s+([^\s]+)", cmd)
+                    m = re.search(r"--csrf_token(?:=|\s+)([^\s]+)", cmd)
                     if m:
                         found.append((int(entry), m.group(1)))
             except Exception:
@@ -236,7 +306,72 @@ def _discover_ls_candidates() -> list[tuple[int, str]]:
     return found
 
 
-def _listening_ports_for_pid(pid: int) -> list[int]:
+def _discover_ls_candidates_darwin() -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid=,args="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        for line in out.splitlines():
+            line = line.strip()
+            if not line or "language_server" not in line or "--csrf_token" not in line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                m = re.search(r"--csrf_token(?:=|\s+)([^\s]+)", parts[1])
+                if m:
+                    found.append((int(parts[0]), m.group(1)))
+    except Exception:
+        pass
+    return found
+
+
+def _discover_ls_candidates_windows() -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    ps_cmd = (
+        "Get-CimInstance Win32_Process | "
+        "Where-Object { $_.CommandLine -like '*language_server*' -and $_.CommandLine -like '*--csrf_token*' } | "
+        "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
+    )
+    for shell in ("powershell", "pwsh"):
+        try:
+            out = subprocess.check_output(
+                [shell, "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                **_subprocess_no_window_kwargs(),
+            )
+            for line in out.splitlines():
+                if "\t" not in line:
+                    continue
+                pid_s, cmd = line.split("\t", 1)
+                pid_s = pid_s.strip()
+                if pid_s.isdigit():
+                    m = re.search(r"--csrf_token(?:=|\s+)([^\s\"']+)", cmd)
+                    if m:
+                        found.append((int(pid_s), m.group(1)))
+            return found
+        except Exception:
+            continue
+    return found
+
+
+def _discover_ls_candidates() -> list[tuple[int, str]]:
+    """Find running local Antigravity language_server processes and their CSRF tokens."""
+    if sys.platform.startswith("linux"):
+        return _discover_ls_candidates_linux()
+    if sys.platform == "darwin":
+        return _discover_ls_candidates_darwin()
+    if sys.platform == "win32":
+        return _discover_ls_candidates_windows()
+    return []
+
+
+def _listening_ports_linux(pid: int) -> list[int]:
     inodes: set[str] = set()
     fd_dir = f"/proc/{pid}/fd"
     try:
@@ -270,6 +405,61 @@ def _listening_ports_for_pid(pid: int) -> list[int]:
         except Exception:
             pass
     return ports
+
+
+def _listening_ports_darwin(pid: int) -> list[int]:
+    ports: list[int] = []
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-Pan", "-p", str(pid), "-iTCP", "-sTCP:LISTEN"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        for line in out.splitlines():
+            m = re.search(r":(\d+)\s+\(LISTEN\)", line)
+            if m:
+                port = int(m.group(1))
+                if port not in ports:
+                    ports.append(port)
+    except Exception:
+        pass
+    return ports
+
+
+def _listening_ports_windows(pid: int) -> list[int]:
+    ports: list[int] = []
+    pid_str = str(pid)
+    try:
+        out = subprocess.check_output(
+            ["netstat", "-ano", "-p", "tcp"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.5,
+            **_subprocess_no_window_kwargs(),
+        )
+        for line in out.splitlines():
+            parts = line.split()
+            # TCP    127.0.0.1:50196    0.0.0.0:0    LISTENING    12345
+            if len(parts) >= 5 and parts[-1] == pid_str and parts[-2].upper() == "LISTENING":
+                m = re.search(r":(\d+)$", parts[1])
+                if m:
+                    port = int(m.group(1))
+                    if port not in ports:
+                        ports.append(port)
+    except Exception:
+        pass
+    return ports
+
+
+def _listening_ports_for_pid(pid: int) -> list[int]:
+    if sys.platform.startswith("linux"):
+        return _listening_ports_linux(pid)
+    if sys.platform == "darwin":
+        return _listening_ports_darwin(pid)
+    if sys.platform == "win32":
+        return _listening_ports_windows(pid)
+    return []
 
 
 def _recompute_pool_countdowns(data: dict, now: float) -> dict:
@@ -482,20 +672,32 @@ def _parse_model_quotas(raw_data: dict, summary_raw: dict | None = None) -> dict
     }
 
 
+def _quota_cache_read_candidates() -> list[Path]:
+    candidates: list[Path] = [QUOTA_CACHE_FILE]
+    sidecar_data_root = BRAIN_DIR.parent / "sidecar_data"
+    if sidecar_data_root.is_dir():
+        for pattern in (
+            "antigravity-usage/*/data/quota_cache.json",
+            "antigravity-usage/data/quota_cache.json",
+        ):
+            for p in sidecar_data_root.glob(pattern):
+                if p not in candidates:
+                    candidates.append(p)
+    return candidates
+
+
 def _save_cached_quota(data: dict) -> None:
     text = json.dumps(data, indent=2)
-    for p in CACHE_CANDIDATES:
-        try:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text, encoding="utf-8")
-        except Exception:
-            pass
+    try:
+        _atomic_write_text(QUOTA_CACHE_FILE, text)
+    except Exception:
+        pass
 
 
 def _read_cached_quota(now: float) -> dict | None:
     best: dict | None = None
     best_ts = -1.0
-    for p in CACHE_CANDIDATES:
+    for p in _quota_cache_read_candidates():
         if not p.exists():
             continue
         try:
@@ -547,10 +749,10 @@ def fetch_language_server_quota(force: bool = False) -> dict | None:
             except Exception:
                 _LS_ENDPOINT_CACHE = None
 
-        # 2. Try env vars injected by Antigravity
-        env_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-        env_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
-        if env_addr and env_token:
+        # 2. Try env vars injected by Antigravity (loopback only)
+        env_addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+        env_token = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+        if env_addr and env_token and _is_loopback_address(env_addr):
             for proto in ("http", "https"):
                 try:
                     base_url = f"{proto}://{env_addr}/exa.language_server_pb.LanguageServerService"
@@ -563,7 +765,7 @@ def fetch_language_server_quota(force: bool = False) -> dict | None:
                 except Exception:
                     continue
 
-        # 3. Scan /proc across all language_server processes
+        # 3. Fallback: scan local language_server processes (Linux / macOS / Windows)
         for pid, token in _discover_ls_candidates():
             for port in _listening_ports_for_pid(pid):
                 for proto in ("http", "https"):
@@ -593,9 +795,10 @@ def _parse_transcript_cached(fpath: str) -> dict | None:
         return None
 
     mtime, size = st.st_mtime, st.st_size
-    cached = _TRANSCRIPT_CACHE.get(fpath)
-    if cached is not None and cached[0] == mtime and cached[1] == size:
-        return cached[2]
+    with _TRANSCRIPT_LOCK:
+        cached = _TRANSCRIPT_CACHE.get(fpath)
+        if cached is not None and cached[0] == mtime and cached[1] == size:
+            return cached[2]
 
     p = Path(fpath)
     conv_id = p.parents[2].name
@@ -701,7 +904,8 @@ def _parse_transcript_cached(fpath: str) -> dict | None:
         "call_events": call_events,
         "turn_timestamps": turn_timestamps,
     }
-    _TRANSCRIPT_CACHE[fpath] = (mtime, size, parsed)
+    with _TRANSCRIPT_LOCK:
+        _TRANSCRIPT_CACHE[fpath] = (mtime, size, parsed)
     return parsed
 
 
@@ -777,15 +981,23 @@ def collect_telemetry(force_quota: bool = False, session_id: str | None = None) 
                 }],
             })
 
-    # Discover transcripts
-    pattern = str(BRAIN_DIR / "*" / ".system_generated" / "logs" / "transcript.jsonl")
-    all_files = sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)
+    # Discover transcripts (safe across Windows/macOS/Linux paths)
+    raw_paths: list[tuple[float, str]] = []
+    if BRAIN_DIR.is_dir():
+        for tp in BRAIN_DIR.glob("*/.system_generated/logs/transcript.jsonl"):
+            try:
+                raw_paths.append((tp.stat().st_mtime, str(tp)))
+            except OSError:
+                continue
+    raw_paths.sort(key=lambda item: item[0], reverse=True)
+    all_files = [p for _, p in raw_paths]
 
-    # Prune deleted files from cache
+    # Prune deleted files from cache (thread-safe)
     existing_set = set(all_files)
-    for stale_key in list(_TRANSCRIPT_CACHE.keys()):
-        if stale_key not in existing_set:
-            _TRANSCRIPT_CACHE.pop(stale_key, None)
+    with _TRANSCRIPT_LOCK:
+        for stale_key in list(_TRANSCRIPT_CACHE.keys()):
+            if stale_key not in existing_set:
+                _TRANSCRIPT_CACHE.pop(stale_key, None)
 
     week_cutoff = now - (WEEKLY_DAYS * 86400)
     local_today = datetime.now().date()
@@ -1672,28 +1884,37 @@ refreshData(false);
 """
 
 
+class UsageHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class UsageHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         req_path = parsed.path
         if req_path in ("/", "/index.html"):
+            body = HTML_PAGE.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            self.wfile.write(HTML_PAGE.encode("utf-8"))
+            self.wfile.write(body)
         elif req_path in ("/api/telemetry", "/api/status"):
             qs = parse_qs(parsed.query)
             force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
             session_id = qs.get("session", [""])[0].strip() or None
             data = collect_telemetry(force_quota=force, session_id=session_id)
+            body = json.dumps(data).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            self.wfile.write(json.dumps(data).encode("utf-8"))
+            self.wfile.write(body)
         else:
             self.send_response(404)
             self.end_headers()
@@ -1703,6 +1924,11 @@ class UsageHandler(BaseHTTPRequestHandler):
 
 
 def print_cli() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     data = collect_telemetry(force_quota=True)
     badge = "LIVE" if data.get("is_live") else f"CACHED ({data.get('cache_age')})"
     print("─" * 68)
@@ -1736,8 +1962,8 @@ def main() -> None:
         or os.environ.get("PORT")
         or DEFAULT_PORT
     )
-    server = ThreadingHTTPServer(("127.0.0.1", port), UsageHandler)
-    print(f"Antigravity Usage listening on http://127.0.0.1:{port}")
+    server = UsageHTTPServer(("127.0.0.1", port), UsageHandler)
+    print(f"Antigravity Usage listening on http://127.0.0.1:{port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

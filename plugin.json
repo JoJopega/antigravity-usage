@@ -1,0 +1,16 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "antigravity-usage",
+  "displayName": "Usage Monitor",
+  "version": "1.0.0",
+  "description": "Live official model quotas, prompt cache telemetry, active context window health, and 7-day usage activity in the Antigravity side pane.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "JoJopega",
+    "url": "https://github.com/JoJopega"
+  },
+  "homepage": "https://github.com/JoJopega/antigravity-usage",
+  "repository": "https://github.com/JoJopega/antigravity-usage",
+  "license": "MIT",
+  "keywords": ["usage", "quota", "telemetry", "cache", "context", "monitor"]
+}
